@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="매직보드">
+  <rect width="64" height="64" rx="14" fill="#171719"/>
+  <path fill="#fffdfa" d="M9 52V16h9.5L30 36l8.5-15C43 22.5 44.2 26 45 31H51V52H42V33L33 49H27L18 33V52Z"/>
+  <path fill="#ff594e" transform="translate(0 -1)" d="M48 5c1.7 8.6 3.4 10.3 12 12-8.6 1.7-10.3 3.4-12 12-1.7-8.6-3.4-10.3-12-12C44.6 15.3 46.3 13.6 48 5Z"/>
+</svg>
