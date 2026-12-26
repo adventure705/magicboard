@@ -208,6 +208,11 @@ th:first-child, td:first-child { min-width: clamp(151px, 24vw, 235px); max-width
 #shopTrend::backdrop { background: #17171980; }
 #trendTitle { overflow-wrap: anywhere; }
 #trendRanges .segments button{flex:1;padding-inline:5px;font-size:15px}
+#trendCalendar{display:grid;grid-template-columns:44px minmax(0,1fr) 44px;gap:8px;margin-top:12px}
+#trendCalendar button{font-size:23px;line-height:1;padding:0}
+#trendCalendar button:disabled{opacity:.4;cursor:default}
+#trendMonth{width:100%;font-size:16px;font-weight:700;text-align:center}
+@media(max-width:450px){#trendRanges .segments{display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}}
 #trendSummary{margin:12px 0 16px;font-size:14px;color:var(--muted)}
 .trend-series time small{display:block;color:var(--muted);font-size:12px}
 #trendTotal { margin-block: 12px; color: var(--muted); }
@@ -430,8 +435,14 @@ th .shop-select { vertical-align:middle; margin-right:6px; }
   <div id="trendRanges">
     <div class="segments" role="group" aria-label="판매 추이 기간">
       <button type="button" data-trend-range="daily">최근 30일</button>
-      <button type="button" data-trend-range="monthly">월별</button>
+      <button type="button" data-trend-range="calendar">월 선택</button>
+      <button type="button" data-trend-range="monthly">월별 합계</button>
       <button type="button" data-trend-range="yearly">연도별</button>
+    </div>
+    <div id="trendCalendar" hidden>
+      <button id="trendPrev" type="button" aria-label="이전 달">‹</button>
+      <select id="trendMonth" aria-label="판매 추이 연월"></select>
+      <button id="trendNext" type="button" aria-label="다음 달">›</button>
     </div>
     <p id="trendSummary" role="status"></p>
   </div>
@@ -894,13 +905,33 @@ $('addShopForm').onsubmit=async event=>{event.preventDefault();if(addBusy||!writ
 $('form').elements.namedItem('url').onchange=event=>{const clean=cleanShopUrl(event.target.value);if(clean){event.target.value=clean;if(!$('form').elements.namedItem('name').value)$('form').elements.namedItem('name').value=clean.split('/').pop()}};
 $('form').onsubmit=async event=>{event.preventDefault();if(!writeAllowed())return;const form=$('form'),url=cleanShopUrl(form.elements.namedItem('url').value),name=form.elements.namedItem('name').value.trim();if(!url){$('error').textContent='https://www.etsy.com/shop/샵이름 형식으로 입력하세요.';return}if(!name){$('error').textContent='표시 이름을 입력하세요.';return}if(shops.some(shop=>shop.id!==editing&&cleanShopUrl(shop.url)?.toLowerCase()===url.toLowerCase())){$('error').textContent='이미 등록된 샵입니다.';return}const values={name,url,country:form.elements.namedItem('country').value.trim(),visibility:form.elements.namedItem('visibility').value,memo:form.elements.namedItem('memo').value};const expected={};Object.keys(values).forEach(key=>expected[key]=editBase?.[key]??'');const changes={};Object.keys(values).forEach(key=>{if(String(values[key])!==String(expected[key]))changes[key]=values[key]});if(!Object.keys(changes).length){closeEdit();return}const ok=await mutate({action:'patch',id:editing,values:changes,expected:Object.fromEntries(Object.keys(changes).map(key=>[key,expected[key]]))});if(ok)closeEdit();};
 $('deleteCancel').onclick=()=>{$('deleteDialog').close();pendingDeleteIds=[]};$('deleteConfirm').onclick=async()=>{const ids=[...pendingDeleteIds];const ok=await mutate({action:'remove',ids});if(ok){watchUndoIds=ids;checked.clear();if(ids.includes(editing))closeEdit();$('undoText').textContent=ids.length+'개 샵의 추적을 중단했습니다. 이력은 보존됩니다.';$('undoBar').hidden=false;$('deleteDialog').close();pendingDeleteIds=[]}};$('undo').onclick=async()=>{if(!watchUndoIds.length)return;const ids=[...watchUndoIds];const ok=await mutate({action:'restore',ids});if(ok){watchUndoIds=[];$('undoBar').hidden=true}};
+function monthDays(month){
+  const [year,number]=month.split('-').map(Number);
+  const last=new Date(Date.UTC(year,number,0)).getUTCDate();
+  return endingDays(month+'-'+last,last).reverse();
+}
+function setupTrendMonths(id,end){
+  const select=$('trendMonth');
+  const last=dashboardData.anchorDay.slice(0,7);
+  const firstYear=Object.keys(dashboardData.history?.[id]||{}).reduce((year,day)=>Math.min(year,Number(day.slice(0,4))),Number(end.slice(0,4)));
+  const choices=[];
+  for(let year=Number(last.slice(0,4));year>=firstYear;year--){
+    for(let month=12;month>=1;month--){
+      const key=year+'-'+String(month).padStart(2,'0');
+      if(key<=last)choices.push(new Option(year+'년 '+month+'월',key));
+    }
+  }
+  select.replaceChildren(...choices);
+  select.value=end.slice(0,7);
+}
 function salesSeries(id,range,end){
   const records=dashboardData.history?.[id]||{};
-  if(range==='daily'){
-    return endingDays(end,30).map(day=>({
+  if(range==='daily'||range==='calendar'){
+    const dates=range==='daily'?endingDays(end,30):monthDays(end);
+    return dates.map(day=>({
       key:day,label:short(day)+' ('+calendarDay(day).name+')',
-      value:periodValue(dashboardData,id,day,'daily','sold'),
-      hint:observationHint(dashboardData,id,day,'daily')
+      value:day>dashboardData.anchorDay?null:periodValue(dashboardData,id,day,'daily','sold'),
+      hint:day>dashboardData.anchorDay?'마지막 집계일 이후':observationHint(dashboardData,id,day,'daily')
     }));
   }
   const groups=new Map();
@@ -919,9 +950,9 @@ function salesSeries(id,range,end){
     hint:group.count+'일 기록 합계'
   }));
 }
-function drawTrend(points,emptyText) {
+function drawTrend(points,emptyText,showDates=false) {
   const max=points.reduce((n,p)=>Math.max(n,Math.abs(p.value??0)),1);
-  $('trendContent').innerHTML=points.some(p=>Number.isFinite(p.value))?'<ul class="trend-series">'+points.map(({key,label,value,hint,count})=>{
+  $('trendContent').innerHTML=showDates||points.some(p=>Number.isFinite(p.value))?'<ul class="trend-series">'+points.map(({key,label,value,hint,count})=>{
     const width=value===null?0:Math.abs(value)/max*100;
     return '<li title="'+esc(hint)+'"><time datetime="'+esc(key)+'">'+esc(label)+(count?'<small>'+count+'일 기록</small>':'')+'</time>'+
       '<span class="trend-track" aria-hidden="true"><span style="width:'+width+'%;'+(value<0?'background:var(--coral)':'')+'"></span></span>'+
@@ -947,22 +978,35 @@ function showShopTrend(id,fav) {
     drawTrend(points,periodLabels[period]+' 즐겨찾기 기록이 없습니다.');
   }else{
     const end=selectedDate||dashboardData.anchorDay;
+    const picker=$('trendMonth');
+    setupTrendMonths(id,end);
     function switchRange(range){
-      for(const button of controls.querySelectorAll('button')){
+      const calendar=range==='calendar';
+      $('trendCalendar').hidden=!calendar;
+      $('trendPrev').disabled=picker.selectedIndex===picker.options.length-1;
+      $('trendNext').disabled=picker.selectedIndex===0;
+      for(const button of controls.querySelectorAll('[data-trend-range]')){
         const on=button.dataset.trendRange===range;
         button.classList.toggle('on',on);
         button.setAttribute('aria-pressed',String(on));
       }
-      const points=salesSeries(id,range,end);
+      const points=salesSeries(id,range,calendar?picker.value:end);
       const known=points.filter(p=>p.value!==null);
       const totalSold=known.reduce((sum,p)=>sum+p.value,0);
-      const dates=range==='daily'?points.at(-1).key+' ~ '+end:end+' 기준';
-      $('trendSummary').textContent=dates+(known.length?' · 기록 합계 '+num(totalSold)+'개':'')+
-        (range==='daily'?' · '+known.length+'/30일 확인':' · 기록이 있는 날짜만 합산');
-      drawTrend(points,'해당 기간에 확인된 일별 판매 기록이 없습니다.');
+      const dates=calendar?picker.selectedOptions[0].text:range==='daily'?points.at(-1).key+' ~ '+end:end+' 기준';
+      $('trendSummary').textContent=dates+(known.length?' · 기록 합계 '+num(totalSold)+'개':' · 판매 기록 없음')+
+        (range==='daily'||calendar?' · '+known.length+'/'+points.length+'일 확인':' · 기록이 있는 날짜만 합산')+
+        (calendar&&known.length<points.length?' · – 미기록':'');
+      drawTrend(points,'해당 기간에 확인된 일별 판매 기록이 없습니다.',calendar);
       $('shopTrend').scrollTop=0;
     }
+    picker.onchange=()=>switchRange('calendar');
     controls.onclick=event=>{
+      if(event.target.id==='trendPrev'||event.target.id==='trendNext'){
+        picker.selectedIndex+=event.target.id==='trendPrev'?1:-1;
+        switchRange('calendar');
+        return;
+      }
       const button=event.target.closest('[data-trend-range]');
       if(button)switchRange(button.dataset.trendRange);
     };
@@ -1039,7 +1083,7 @@ function render(){
   renderDeferred=false;hidePreview();renderLocal();renderListings();bindReadOnly();updateWriteControls();
 }
 render();
-function clearTrend(){$('trendRanges').onclick=null;$('trendSummary').textContent='';const dialog=$('shopTrend');if(dialog.open)dialog.close();for(const id of ['trendTitle','trendTotal','trendContent'])$(id).replaceChildren();$('trendLink').removeAttribute('href');}
+function clearTrend(){$('trendMonth').onchange=null;$('trendMonth').replaceChildren();$('trendRanges').onclick=null;$('trendSummary').textContent='';const dialog=$('shopTrend');if(dialog.open)dialog.close();for(const id of ['trendTitle','trendTotal','trendContent'])$(id).replaceChildren();$('trendLink').removeAttribute('href');}
 function clearPrivate(){
   clearListings();
   sessionEpoch++;renderDeferred=false;hasWritePermission=false;autosave.reset();
