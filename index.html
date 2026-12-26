@@ -415,8 +415,7 @@ th .shop-select { vertical-align:middle; margin-right:6px; }
   <div class="row intro">
     <div><h2>샵별 활성 리스팅</h2><p class="muted">샵명을 누르면 리스팅 증감 추이가 열립니다. 추이 창에서 ‘상품 변화 보기’를 누르면 추가되거나 사라진 상품의 링크를 볼 수 있습니다.</p></div>
     <div class="actions"><label class="date-control">기준일 <input type="date" id="listingDay"></label>
-      <button type="button" id="openRecord">상품 기록 열기</button>
-      <input id="listingFile" type="file" accept=".html" hidden>
+      <button type="button" id="syncListings">기록 새로고침</button>
     </div>
   </div>
   <div class="panel">
@@ -454,7 +453,7 @@ th .shop-select { vertical-align:middle; margin-right:6px; }
 <script src="./config.js?v=20261125-rows7"></script>
 <script src="./sheets-data.js?v=20261125-rows7"></script>
 <script src="./sheets-write.js?v=20261125-rows7"></script>
-<script src="./remote-data.js?v=20261125-rows7"></script>
+<script src="./remote-data.js?v=listinglog1"></script>
 <script src="./autosave.js?v=20261125-rows7"></script>
 <script>(()=>{
 'use strict';
@@ -490,6 +489,78 @@ function clocks() {
 }
 clocks();setInterval(clocks,10000);
 let listingRecords = {};
+function parseListingLog(rows){
+  if(rows[0]?.[0]!=='기록일 (한국)'||rows[0]?.[6]!=='이전 전체 확인일')throw Error('header');
+  const byDay=Object.create(null);
+  const seen=new Set();
+  for(const row of rows.slice(1)){
+    if(!row.length)continue;
+    const [day,url,type,id,title,count,prior]=row;
+    const key=cleanShopUrl(url)?.toLowerCase();
+    if(!key||!/^\d{4}-\d{2}-\d{2}$/.test(day))throw Error('date');
+    const shopsOnDay=byDay[day]??=Object.create(null);
+    const record=shopsOnDay[key]??={added:[],removed:[]};
+    if(type==='추가'||type==='사라짐'){
+      if(!/^\d+$/.test(id)||typeof title!=='string'||!title.trim())throw Error('item');
+      const unique=day+'|'+key+'|'+id;
+      if(seen.has(unique))throw Error('duplicate');
+      seen.add(unique);
+      record[type==='추가'?'added':'removed'].push([String(id),title]);
+    }else{
+      if(record.status||!['전체','휴점','일부'].includes(type))throw Error('status');
+      record.status=type;
+      record.paused=type==='휴점';
+      record.complete=type==='전체';
+      record.count=record.paused?null:count;
+      record.previous=prior||null;
+      if(!record.paused&&(!Number.isSafeInteger(count)||count<0))throw Error('count');
+    }
+  }
+  const lastFull=new Map();
+  for(const day of Object.keys(byDay).sort()){
+    for(const [key,record] of Object.entries(byDay[day])){
+      const previous=lastFull.get(key);
+      const changes=record.added.length+record.removed.length;
+      if(!record.status||(!record.complete&&(changes||record.previous)))throw Error('missing observation');
+      if(!record.complete)continue;
+      if((previous?.day??null)!==record.previous||(!previous&&changes)||
+         (previous&&previous.count+record.added.length-record.removed.length!==record.count))throw Error('comparison');
+      lastFull.set(key,{day,count:record.count});
+    }
+  }
+  return byDay;
+}
+let listingRequest=0,listingReadAt=0,listingError='';
+async function syncListingLog(force=false){
+  if(!watchLoaded||activePane!=='listings'||!remote)return;
+  const button=$('syncListings');
+  if(button.disabled||(!force&&Date.now()-listingReadAt<60000))return;
+  const request=++listingRequest;
+  const epoch=sessionEpoch;
+  button.disabled=true;
+  button.textContent='불러오는 중…';
+  listingError='';
+  renderListings();
+  try{
+    const rows=await remote.readListingLog();
+    if(request!==listingRequest||epoch!==sessionEpoch||!watchLoaded)return;
+    const next=parseListingLog(rows);
+    const latest=Object.keys(next).sort().pop();
+    if(!listingDay.value||listingDay.value===listingDay.max)listingDay.value=latest||dashboardData.anchorDay;
+    listingRecords=next;
+    listingReadAt=Date.now();
+  }catch{
+    if(request!==listingRequest||epoch!==sessionEpoch)return;
+    listingError='상품 기록을 불러오지 못했습니다. '+(listingReadAt?'이전 기록을 표시합니다. ':'')+'시트 연결을 확인하고 다시 불러오세요.';
+  }finally{
+    if(request===listingRequest&&epoch===sessionEpoch){
+      button.disabled=false;
+      button.textContent='기록 새로고침';
+      renderListings();
+    }
+  }
+}
+
 const listingDay = $('listingDay');
 function listingShopKey(shop){return cleanShopUrl(shop.url)?.toLowerCase()}
 function listingDelta(shop,day){
@@ -499,40 +570,34 @@ function listingDelta(shop,day){
   if(entry?.paused||prior?.paused||!Number.isFinite(entry?.count)||!Number.isFinite(prior?.count))return null;
   return entry.count-prior.count;
 }
-function listingHistoryFor(shop) {
-  const url=cleanShopUrl(shop.url)?.toLowerCase();
-  return Object.keys(listingRecords).filter(d=>d<=listingDay.value && listingRecords[d][url])
-    .sort().reverse().map(day=>({day,...listingRecords[day][url]}));
-}
 function listingComparison(shop) {
-  const history=listingHistoryFor(shop);
-  const current=history.find(entry=>entry.day===listingDay.value);
-  const previous=history.find(entry=>entry.day<listingDay.value && entry.complete);
-  if(!current?.complete || !previous)return {history,current};
-  const diff=(a,b)=>Object.entries(a.items).filter(([id])=>!Object.hasOwn(b.items,id));
-  return {history,current,previous,added:diff(current,previous),removed:diff(previous,current)};
+  const key=listingShopKey(shop);
+  const current=listingRecords[listingDay.value]?.[key];
+  const previous=current?.previous;
+  if(!current?.complete||!previous)return {current};
+  return {current,previous,added:current.added,removed:current.removed};
 }
 function listingLinks(items){
   return '<ul>'+items.map(([id,name])=>'<li><a target="_blank" rel="noopener noreferrer" href="https://www.etsy.com/listing/'+encodeURIComponent(id)+'">'+esc(name)+' ↗</a></li>').join('')+'</ul>';
 }
 function openListingShop(shop){
-  const {history,current,previous,added,removed}=listingComparison(shop);
+  const {current,previous,added,removed}=listingComparison(shop);
   $('listingHeading').textContent=shop.name+' 상품 변화';
   $('visitShop').href=cleanShopUrl(shop.url);
   const count=listingQuantity(shop,listingDay.value);
   let content='<p>'+listingDay.value+' · 활성 리스팅 '+(Number.isFinite(count)?num(count)+'개':'확인 불가')+'</p>';
   if(previous){
-    content+='<p>'+previous.day+' → '+current.day+'</p><h3 class="positive">추가 '+added.length+'개</h3>'+listingLinks(added)+
-      '<h3 class="negative">목록에서 사라짐 '+removed.length+'개</h3>'+listingLinks(removed)+
+    content+='<p>'+previous+' → '+listingDay.value+'</p>';
+    if(added.length)content+='<h3 class="positive">추가 '+added.length+'개</h3>'+listingLinks(added);
+    if(removed.length)content+='<h3 class="negative">목록에서 사라짐 '+removed.length+'개</h3>'+listingLinks(removed)+
       '<p class="muted">판매 완료, 만료, 비공개 등으로 사라질 수 있습니다. 이전 링크가 열리지 않을 수 있습니다.</p>';
-  }else if(!Object.keys(listingRecords).length){
-    content+='<p>리스팅 변화 상단의 <b>상품 기록 열기</b>에서 수집한 매직보드 HTML을 선택하세요. 전체 기록이 두 번 있어야 상품별 변화를 비교할 수 있습니다.</p>';
-  }else if(!history.length) content+='<p>이 샵의 상품 기록이 기준일까지 없습니다. 샵 주소와 수집 날짜를 확인해 주세요.</p>';
-  else if(current?.paused) content+='<p>샵 휴점 중</p>';
-  else if(current?.complete) content+='<p>첫 전체 기록입니다. 다음 전체 기록부터 변화를 비교합니다.</p>';
-  else content+='<p>기준일의 전체 상품 기록이 없습니다. 전체 기록이 있는 날로 기준일을 바꿔 주세요.</p>';
-  const latest=history.find(entry=>!entry.paused);
-  if(latest)content+='<details '+(!previous?'open':'')+'><summary>'+latest.day+' · '+(latest.complete?'전체 목록':'일부 확인')+' ('+Object.keys(latest.items).length+')</summary>'+listingLinks(Object.entries(latest.items))+'</details>';
+    if(!added.length&&!removed.length)content+='<p>추가되거나 사라진 상품이 없습니다.</p>';
+  }else if(listingError)content+='<p>'+esc(listingError)+'</p>';
+  else if(!listingReadAt)content+='<p>Google Sheets에서 상품 기록을 불러오고 있습니다.</p>';
+  else if(current?.paused)content+='<p>샵 휴점 중입니다. 상품 변화를 비교하지 않았습니다.</p>';
+  else if(current?.complete)content+='<p>첫 전체 기록입니다. 다음 전체 기록부터 추가되거나 사라진 상품만 표시합니다.</p>';
+  else if(current)content+='<p>일부 상품만 확인되어 비교를 건너뛰었습니다.</p>';
+  else content+='<p>이 날짜에 샵을 확인한 기록이 없습니다. 기준일을 바꿔 주세요.</p>';
   $('listingBody').innerHTML=content;
   $('listingPopup').showModal();
   $('listingPopup').scrollTop=0;
@@ -564,7 +629,7 @@ function renderListings(){
   const dates=Object.keys(listingRecords);
   const latest=dates.concat(dashboardData.anchorDay).sort().pop();
   listingDay.max=latest;
-  if(!listingDay.value||!listingDay.validity.valid)listingDay.value=latest;
+  if(!listingDay.value||!listingDay.validity.valid)listingDay.value=dates.sort().at(-1)||latest;
   const week=endingDays(listingDay.value,7);
   const columns=[{key:'name',name:'샵명'},...week.map(day=>({key:'day:'+day,name:short(day),day}))];
   if(!columns.some(col=>col.key===gridSort.listings.key)){
@@ -584,7 +649,8 @@ function renderListings(){
     return '<tr><td><button class="shop-name" data-listing-trend="'+esc(shop.id)+'" aria-haspopup="dialog">'+esc(shop.name)+'</button></td>'+cells.join('')+'</tr>';
   });
   $('listingGrid').innerHTML='<table><thead><tr>'+headers+'</tr></thead><tbody>'+rows.join('')+'</tbody></table>';
-  $('listingNote').textContent=dates.length?'상품 기록 '+dates.length+'일 · 전체 목록끼리 상품 번호를 비교합니다.':'시트 기준으로 일별 증감을 표시합니다. 상품별 링크는 상품 기록 열기에서 수집한 대시보드 HTML을 선택하세요.';
+  $('listingNote').textContent=listingError||($('syncListings').disabled?'Google Sheets에서 상품 기록을 불러오는 중…':
+    dates.length?'Google Sheets · 마지막 상품 기록 '+dates.sort().at(-1)+' · 기록이 있는 '+dates.length+'일 · 전체 기록끼리 비교합니다.':'상품 기록이 없습니다. 시트의 수량 변화만 표시합니다.');
 }
 $('listingGrid').onclick=e=>{
   const sort=e.target.closest('[data-sort]');
@@ -594,40 +660,11 @@ $('listingGrid').onclick=e=>{
 };
 $('listingDay').onchange=renderListings;
 $('closeListings').onclick=()=>$('listingPopup').close();
-$('openRecord').onclick=()=>$('listingFile').click();
-$('listingFile').onchange=async event=>{
-  const file=event.target.files[0],epoch=sessionEpoch;
-  if(!file)return;
-  event.target.value='';
-  try{
-    const html=await file.text();
-    if(!watchLoaded||epoch!==sessionEpoch)return;
-    const start='<script type="application/json" id="listingHistory">';
-    const section=html.split(start)[1];
-    const records=JSON.parse(section.split('</scr'+'ipt>')[0]);
-    const dates=Object.keys(records).sort();
-    if(!dates.length||!dates.every(day=>/^\d{4}-\d{2}-\d{2}$/.test(day)))throw Error();
-    const allowed=new Set(shops.map(shop=>cleanShopUrl(shop.url)?.toLowerCase()));
-    const accepted={};
-    for(const day of dates){
-      const entries=Object.entries(records[day]).filter(([url])=>allowed.has(url));
-      for(const [,record] of entries){
-        const ids=Object.keys(record.items);
-        if((!record.paused&&(!Number.isSafeInteger(record.count)||record.count<0))||
-           ids.some(id=>!/^\d+$/.test(id)||typeof record.items[id]!=='string')||
-           (record.complete&&ids.length!==record.count))throw Error();
-      }
-      if(entries.length)accepted[day]=Object.fromEntries(entries);
-    }
-    if(!Object.keys(accepted).length)throw Error();
-    listingRecords=accepted;
-    listingDay.value=Object.keys(accepted).pop();
-    renderListings();
-  }catch{$('listingNote').textContent='상품 기록을 읽을 수 없습니다. 리스팅 기록이 포함된 매직보드 HTML을 선택하세요.'}
-};
+$('syncListings').onclick=()=>syncListingLog(true);
 function clearListings(){
   if($('listingPopup').open)$('listingPopup').close();
-  listingRecords={};listingDay.value='';
+  listingRequest++;listingReadAt=0;listingError='';listingRecords={};listingDay.value='';listingDay.removeAttribute('max');
+  $('syncListings').disabled=false;$('syncListings').textContent='기록 새로고침';
   for(const id of ['listingGrid','listingBody','listingHeading','listingNote'])$(id).replaceChildren();
   $('visitShop').removeAttribute('href');
 }
@@ -637,7 +674,7 @@ function selectPane(pane){
   document.querySelectorAll('[data-pane]').forEach(b=>{const selected=b.dataset.pane===pane;b.setAttribute('aria-selected',String(selected));$(b.dataset.pane).hidden=!selected});
   $('pageTitle').textContent=pane==='sales'?'판매 대시보드':pane==='favorites'?'샵 즐겨찾기':pane==='listings'?'리스팅 변화':'연결·수집';
   $('timeAnalytics').hidden=pane==='settings'||pane==='listings';
-  if(pane==='listings'){renderListings();return}
+  if(pane==='listings'){renderListings();syncListingLog();return}
   if(watchLoaded && pane!=='settings'){updateAnalytics();refreshTableLayout()}
 }
 document.querySelectorAll('[data-pane]').forEach(b=>b.onclick=()=>selectPane(b.dataset.pane));
@@ -1146,6 +1183,7 @@ function onState({phase,text,error,canLogin,canRefresh,authenticated:nextAuthent
   const label=(phase==='connected'&&(!signed||!watchLoaded))?'시트 읽기 대기 중':text||messages[phase]||messages.error;
   watchStatus(label,error||phase==='error'||phase==='expired',phase==='connected'&&(!signed||!watchLoaded)?'loading':phase);
   $('watchSignIn').hidden=signed;$('watchSignIn').disabled=signed||!canLogin||phase==='loading';
+  if(phase==='connected'&&signed&&activePane==='listings')syncListingLog();
   $('watchRefresh').disabled=!signed||!canRefresh||phase==='loading';$('watchLogout').hidden=!signed;
   if(!watchLoaded)$('watchGateMessage').textContent=(phase==='sign-in-required'?messages[phase]:label);
   if(watchLoaded){updateWriteControls();autosave.wake()}
@@ -1160,7 +1198,7 @@ try{
   if(!window.MagicBoardRemote?.create||!window.MagicBoardSheets?.buildDashboardData){unavailable()}else{
     remote=window.MagicBoardRemote.create({config,onData:applyData,onClear:clearPrivate,onState,shouldAutoRefresh:()=>watchLoaded&&!autosave.hasUnsaved()&&!addDirty&&document.activeElement!==$('addShopUrl')&&$('form').hidden&&!$('deleteDialog').open&&!document.activeElement?.matches('input,textarea,select')});
     const run=method=>{try{Promise.resolve(remote[method]()).catch(unavailable)}catch{unavailable()}};
-    $('watchSignIn').onclick=()=>run('login');$('watchLogout').onclick=()=>run('logout');$('watchRefresh').onclick=()=>run('refresh');run('init');
+    $('watchSignIn').onclick=()=>run('login');$('watchLogout').onclick=()=>run('logout');$('watchRefresh').onclick=()=>{listingReadAt=0;run('refresh')};run('init');
   }
 }catch{unavailable()}
 
