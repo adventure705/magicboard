@@ -170,7 +170,17 @@
         document.addEventListener('visibilitychange',()=>{if(!document.hidden&&!busy){if(valid()&&autoAllowed())refresh({auto:true,force:true});else if(token&&!valid())expired()}});
       }catch(error){ready=false;state('error',error.message||'Google 로그인 도구를 불러오지 못했습니다.',true)}
     }
-    return Object.freeze({init,login,logout,refresh:()=>refresh({force:true}),mutate});
+    async function readListingLog(){
+      if(!verified||!valid())throw new Error('시트 로그인이 필요합니다.');
+      const initial=epoch,controller=new AbortController();
+      const timeout=setTimeout(()=>controller.abort(),25000);
+      try{
+        const [rows]=await batch(["'상품 기록'!A1:G"],controller.signal);
+        if(initial!==epoch||!verified||!valid())throw new Error('연결이 변경되었습니다.');
+        return rows;
+      }finally{clearTimeout(timeout)}
+    }
+    return Object.freeze({init,login,logout,readListingLog,refresh:()=>refresh({force:true}),mutate});
   }
   root.MagicBoardRemote=Object.freeze({create,creationViewPlan});
 })(globalThis);
