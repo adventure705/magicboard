@@ -207,6 +207,9 @@ th:first-child, td:first-child { min-width: clamp(151px, 24vw, 235px); max-width
 #shopTrend { width: min(540px, calc(100% - 28px)); max-height: 86dvh; padding: clamp(16px, 3vw, 28px); border: 1px solid var(--line); border-radius: 20px; color: var(--ink); background: var(--paper); }
 #shopTrend::backdrop { background: #17171980; }
 #trendTitle { overflow-wrap: anywhere; }
+#trendRanges .segments button{flex:1;padding-inline:5px;font-size:15px}
+#trendSummary{margin:12px 0 16px;font-size:14px;color:var(--muted)}
+.trend-series time small{display:block;color:var(--muted);font-size:12px}
 #trendTotal { margin-block: 12px; color: var(--muted); }
 .trend-empty { background: #f6f2ed; padding: 18px; border-radius: 12px; margin-bottom: 16px; }
 .trend-series { list-style: none; margin: 0 0 16px; padding: 0; display: grid; gap: 8px; }
@@ -424,6 +427,14 @@ th .shop-select { vertical-align:middle; margin-right:6px; }
 <dialog id="shopTrend" aria-labelledby="trendTitle">
   <div class="row"><h2 id="trendTitle"></h2><form method="dialog"><button type="submit">닫기</button></form></div>
   <p id="trendTotal"></p>
+  <div id="trendRanges">
+    <div class="segments" role="group" aria-label="판매 추이 기간">
+      <button type="button" data-trend-range="daily">최근 30일</button>
+      <button type="button" data-trend-range="monthly">월별</button>
+      <button type="button" data-trend-range="yearly">연도별</button>
+    </div>
+    <p id="trendSummary" role="status"></p>
+  </div>
   <div id="trendContent"></div>
   <a id="trendLink" class="shop-link" target="_blank" rel="noopener" aria-label="Etsy 샵 열기" title="샵 메인 · Most recent"><svg aria-hidden="true" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M13 5h6v6m0-6-9 9m7-1v6H5V7h6"/></svg></a>
 </dialog><dialog id="deleteDialog" aria-labelledby="deleteTitle" aria-describedby="deleteDescription"><h2 id="deleteTitle">샵 삭제</h2><p id="deleteDescription">삭제한 샵은 관측 이력은 보존한 채 추적만 중단됩니다.</p><p id="deleteNames" class="muted"></p><div class="row"><span></span><div class="actions"><button id="deleteCancel" type="button">취소</button><button id="deleteConfirm" class="primary" type="button">삭제</button></div></div></dialog>
@@ -501,6 +512,28 @@ function openListingShop(shop){
   $('listingPopup').showModal();
   $('listingPopup').scrollTop=0;
 }
+function applyGridSort(button){
+  const {sortView:view,sort:key}=button.dataset;
+  const order=gridSort[view];
+  const same=sortActivated.has(view)&&order.key===key;
+  if(same&&order.dir==='desc'){
+    gridSort[view]={key:'name',dir:'asc'};
+    sortActivated.delete(view);
+  }else{
+    gridSort[view]={key,dir:same?'desc':'asc'};
+    sortActivated.add(view);
+  }
+  if(view==='listings')renderListings();
+  else render();
+  document.querySelectorAll('[data-sort-view="'+view+'"]').forEach(control=>{
+    if(control.dataset.sort===key)control.focus({preventScroll:true});
+  });
+}
+function listingQuantity(shop,day){
+  const entry=listingRecords[day]?.[cleanShopUrl(shop.url)?.toLowerCase()];
+  if(entry)return entry.paused?null:entry.count;
+  return day===dashboardData.anchorDay?shop.items:null;
+}
 function renderListings(){
   if(!watchLoaded||activePane!=='listings')return;
   const dates=Object.keys(listingRecords);
@@ -508,14 +541,19 @@ function renderListings(){
   listingDay.max=latest;
   if(!listingDay.value||!listingDay.validity.valid)listingDay.value=latest;
   const week=endingDays(listingDay.value,7);
-  const headers=week.map(d=>'<th>'+short(d)+' ('+calendarDay(d).name+')</th>');
-  const roster=[...shops].sort((a,b)=>Number(pinnedShops.has(b.id))-Number(pinnedShops.has(a.id))||a.name.localeCompare(b.name,'ko',{numeric:true}));
+  const columns=[{key:'name',name:'샵명'},...week.map(day=>({key:'day:'+day,name:short(day),day}))];
+  if(!columns.some(col=>col.key===gridSort.listings.key)){
+    gridSort.listings={key:'name',dir:'asc'};
+    sortActivated.delete('listings');
+  }
+  const headers=sortableHeaders(columns,'listings');
+  const roster=gridRows(shops,false,'listings',(shop,key)=>key==='name'?shop.name:listingQuantity(shop,key.slice(4)));
   const rows=roster.map(shop=>{
     const {current,added,removed}=listingComparison(shop);
     const badge=added ? '추가 '+added.length+' · 사라짐 '+removed.length : current?.complete?'첫 기록':current?.paused?'휴점':current?'일부 확인':'';
     const cells=week.map(day=>{
       const entry=listingRecords[day]?.[cleanShopUrl(shop.url)?.toLowerCase()];
-      const value=entry?entry.count:day===dashboardData.anchorDay?shop.items:null;
+      const value=listingQuantity(shop,day);
       const delta=periodValue(dashboardData,shop.id,day,'daily','listings');
       const prior=listingRecords[previousDay(day)]?.[cleanShopUrl(shop.url)?.toLowerCase()];
       const diff=Number.isFinite(entry?.count)&&Number.isFinite(prior?.count)?entry.count-prior.count:!entry&&!prior?delta:null;
@@ -524,10 +562,12 @@ function renderListings(){
     });
     return '<tr><td><button class="shop-name" data-listing-id="'+esc(shop.id)+'" aria-haspopup="dialog">'+esc(shop.name)+'<small>'+badge+'</small></button></td>'+cells.join('')+'</tr>';
   });
-  $('listingGrid').innerHTML='<table><thead><tr><th>샵명</th>'+headers.join('')+'</tr></thead><tbody>'+rows.join('')+'</tbody></table>';
+  $('listingGrid').innerHTML='<table><thead><tr>'+headers+'</tr></thead><tbody>'+rows.join('')+'</tbody></table>';
   $('listingNote').textContent=dates.length?'상품 기록 '+dates.length+'일 · 전체 목록끼리 상품 번호를 비교합니다.':'시트 기준으로 일별 증감을 표시합니다. 상품별 링크는 상품 기록 열기에서 수집한 대시보드 HTML을 선택하세요.';
 }
 $('listingGrid').onclick=e=>{
+  const sort=e.target.closest('[data-sort]');
+  if(sort&&watchLoaded){applyGridSort(sort);return}
   const button=e.target.closest('[data-listing-id]');
   if(button&&watchLoaded)openListingShop(shops.find(shop=>shop.id===button.dataset.listingId));
 };
@@ -656,7 +696,7 @@ const gridStorageKey='magic-board-viewer:pins:'+String(config.spreadsheetId||'')
 const pinnedShops=new Set();
 try {const saved=JSON.parse(localStorage.getItem(gridStorageKey)||'[]');if(Array.isArray(saved))for(const id of saved)if(typeof id==='string')pinnedShops.add(id)}catch{}
 function saveGrid(){try{localStorage.setItem(gridStorageKey,JSON.stringify([...pinnedShops]))}catch{}}
-const gridSort = { sales: { key: 'name', dir: 'asc' }, favorites: { key: 'name', dir: 'asc' } };
+const gridSort = { listings: { key: 'name', dir: 'asc' }, sales: { key: 'name', dir: 'asc' }, favorites: { key: 'name', dir: 'asc' } };
 const sortActivated = new Set();
 const usHolidayCache = new Map();
 function usHolidays(year) {
@@ -718,7 +758,7 @@ function setAddError(message=''){ $('addShopError').textContent=message;$('addSh
 function addShopPlan(){return planAddShop($('addShopUrl').value)}
 function resetShopFilters(){ $('search').value='';$('countryFilter').value='';$('visibilityFilter').value=''; }
 function gridValue(s,key,fav){if(key==='name')return s.name;if(key==='memo')return s.memo||'';if(key==='country')return countryLabel(s.country);if(key==='visibility')return s.visibility;if(key==='items')return s.items;if(key==='total')return fav?s.favorites:s.total;if(key.startsWith('day:'))return periodValue(dashboardData,s.id,key.slice(4),period,fav?'favorites':'sold');const c=gridColumns.find(c=>c.key===key),v=s.custom?.[key];if(v===''||v==null)return null;return c?.type==='number'?Number(v):v}
-function gridRows(rows,fav){const order=gridSort[fav?'favorites':'sales'];return [...rows].sort((a,b)=>{const pinnedFirst=Number(pinnedShops.has(b.id))-Number(pinnedShops.has(a.id));if(pinnedFirst||!order)return pinnedFirst;const x=gridValue(a,order.key,fav),y=gridValue(b,order.key,fav),empty=v=>v==null||v===''||v==='–'||(typeof v==='number'&&!Number.isFinite(v));if(empty(x)||empty(y))return empty(x)&&empty(y)?a.name.localeCompare(b.name,'ko'):empty(x)?1:-1;const n=typeof x==='number'&&typeof y==='number'?x-y:String(x).localeCompare(String(y),'ko',{numeric:true,sensitivity:'base'});return (order.dir==='desc'?-n:n)||a.name.localeCompare(b.name,'ko')})}
+function gridRows(rows,fav,view=fav?'favorites':'sales',read=gridValue){const order=gridSort[view];return [...rows].sort((a,b)=>{const pinnedFirst=Number(pinnedShops.has(b.id))-Number(pinnedShops.has(a.id));if(pinnedFirst||!order)return pinnedFirst;const x=read(a,order.key,fav),y=read(b,order.key,fav),empty=v=>v==null||v===''||v==='–'||(typeof v==='number'&&!Number.isFinite(v));if(empty(x)||empty(y))return empty(x)&&empty(y)?a.name.localeCompare(b.name,'ko'):empty(x)?1:-1;const n=typeof x==='number'&&typeof y==='number'?x-y:String(x).localeCompare(String(y),'ko',{numeric:true,sensitivity:'base'});return (order.dir==='desc'?-n:n)||a.name.localeCompare(b.name,'ko')})}
 const CATEGORY_KEY = 'custom:카테고리';
 const categoryColumn={key:CATEGORY_KEY,name:'카테고리',type:'text'};
 const AUTO_FIELDS = '[data-memo],[data-custom="custom:카테고리"]';
@@ -763,9 +803,12 @@ function customCell(shop,column,className='customcell',editable=false){
 function gridHeaders(fav) {
   const view=fav?'favorites':'sales';
   const columns=[{key:'name',name:'샵명'},categoryColumn,{key:'memo',name:'메모'},{key:'country',name:'국가'},{key:'visibility',name:'SOLD 공개'},{key:'items',name:'활성 리스팅'},{key:'total',name:'마지막 누적'},...gridColumns.filter(column=>column.key!==CATEGORY_KEY),...days.map(day=>({key:'day:'+day,name:short(day),day}))];
+  return sortableHeaders(columns,view);
+}
+function sortableHeaders(columns,view){
   return columns.map(column=>{const sort=gridSort[view],current=sort.key===column.key,active=current&&sortActivated.has(view),direction=sort.dir==='asc'?'ascending':'descending',next=!active?'오름차순 정렬':sort.dir==='asc'?'내림차순 정렬':'기본 정렬로 돌아가기',calendar=column.day?calendarDay(column.day):null,label=column.name+(calendar?' ('+calendar.name+')':'') ,holiday=calendar?.holiday,arrow=!active?'':'<span class="sort-arrow" aria-hidden="true">'+(direction==='ascending'?'↑':'↓')+'</span>';
-    const select=!fav&&column.key==='name'?'<input id="all" class="shop-select" type="checkbox" aria-label="현재 필터 결과 전체 선택">':'';
-    return '<th class="'+(calendar?.style||'')+'" aria-sort="'+(current?direction:'none')+'">'+select+'<button data-sort="'+esc(column.key)+'" data-sort-view="'+view+'" aria-label="'+esc(label+(holiday?' 미국 '+holiday:'')+' '+next)+'" title="'+esc(holiday?'미국 '+holiday+' · '+next:next)+'">'+esc(label)+arrow+(calendar?'<small>'+periodLabels[period]+'</small>':'')+(holiday?'<small class="holiday-label">미국 휴일</small>':'')+'</button></th>';
+    const select=view==='sales'&&column.key==='name'?'<input id="all" class="shop-select" type="checkbox" aria-label="현재 필터 결과 전체 선택">':'';
+    return '<th class="'+(calendar?.style||'')+'" aria-sort="'+(active?direction:'none')+'">'+select+'<button data-sort="'+esc(column.key)+'" data-sort-view="'+view+'" aria-label="'+esc(label+(holiday?' 미국 '+holiday:'')+' '+next)+'" title="'+esc(holiday?'미국 '+holiday+' · '+next:next)+'">'+esc(label)+arrow+(calendar&&view!=='listings'?'<small>'+periodLabels[period]+'</small>':'')+(holiday?'<small class="holiday-label">미국 휴일</small>':'')+'</button></th>';
   }).join('');
 }
 const tableViewports = [$('table'), $('favoriteTable')];
@@ -826,7 +869,7 @@ function edit(id){const shop=shops.find(s=>s.id===id);if(!shop)return;editing=id
 function closeEdit(){editing=null;editBase=null;$('error').textContent='';$('form').hidden=true;if(watchLoaded)render()}
 function promptDelete(ids){const names=ids.map(id=>shops.find(s=>s.id===id)?.name).filter(Boolean);if(!names.length)return;pendingDeleteIds=ids;$('deleteNames').textContent=names.join(', ');$('deleteDescription').textContent='삭제한 샵은 판매·관측 이력을 보존한 채 추적만 중단됩니다. 나중에 되돌릴 수 있습니다.';$('deleteDialog').showModal()}
 function bindReadOnly(){
-document.querySelectorAll('[data-sort]').forEach(b=>b.onclick=()=>{const view=b.dataset.sortView,old=gridSort[view],key=b.dataset.sort;if(sortActivated.has(view)&&old.key===key&&old.dir==='desc'){gridSort[view]={key:'name',dir:'asc'};sortActivated.delete(view)}else{const descending=sortActivated.has(view)&&old.key===key;gridSort[view]={key,dir:descending?'desc':'asc'};sortActivated.add(view)}render();document.querySelectorAll('[data-sort-view="'+view+'"]').forEach(control=>{if(control.dataset.sort===key)control.focus({preventScroll:true})})});
+document.querySelectorAll('#table [data-sort], #favoriteTable [data-sort]').forEach(b=>b.onclick=()=>applyGridSort(b));
 document.querySelectorAll('[data-trend]').forEach(button=>button.onclick=()=>showShopTrend(button.dataset.trend,button.closest('#favoriteTable')!==null));
 document.querySelectorAll('[data-pin]').forEach(button=>button.onclick=()=>{const {pin}=button.dataset;if(pinnedShops.has(pin))pinnedShops.delete(pin);else pinnedShops.add(pin);saveGrid();render()});
 const all=$('all');if(all)all.onchange=event=>{filtered().forEach(shop=>event.target.checked?checked.add(shop.id):checked.delete(shop.id));render()};
@@ -851,20 +894,82 @@ $('addShopForm').onsubmit=async event=>{event.preventDefault();if(addBusy||!writ
 $('form').elements.namedItem('url').onchange=event=>{const clean=cleanShopUrl(event.target.value);if(clean){event.target.value=clean;if(!$('form').elements.namedItem('name').value)$('form').elements.namedItem('name').value=clean.split('/').pop()}};
 $('form').onsubmit=async event=>{event.preventDefault();if(!writeAllowed())return;const form=$('form'),url=cleanShopUrl(form.elements.namedItem('url').value),name=form.elements.namedItem('name').value.trim();if(!url){$('error').textContent='https://www.etsy.com/shop/샵이름 형식으로 입력하세요.';return}if(!name){$('error').textContent='표시 이름을 입력하세요.';return}if(shops.some(shop=>shop.id!==editing&&cleanShopUrl(shop.url)?.toLowerCase()===url.toLowerCase())){$('error').textContent='이미 등록된 샵입니다.';return}const values={name,url,country:form.elements.namedItem('country').value.trim(),visibility:form.elements.namedItem('visibility').value,memo:form.elements.namedItem('memo').value};const expected={};Object.keys(values).forEach(key=>expected[key]=editBase?.[key]??'');const changes={};Object.keys(values).forEach(key=>{if(String(values[key])!==String(expected[key]))changes[key]=values[key]});if(!Object.keys(changes).length){closeEdit();return}const ok=await mutate({action:'patch',id:editing,values:changes,expected:Object.fromEntries(Object.keys(changes).map(key=>[key,expected[key]]))});if(ok)closeEdit();};
 $('deleteCancel').onclick=()=>{$('deleteDialog').close();pendingDeleteIds=[]};$('deleteConfirm').onclick=async()=>{const ids=[...pendingDeleteIds];const ok=await mutate({action:'remove',ids});if(ok){watchUndoIds=ids;checked.clear();if(ids.includes(editing))closeEdit();$('undoText').textContent=ids.length+'개 샵의 추적을 중단했습니다. 이력은 보존됩니다.';$('undoBar').hidden=false;$('deleteDialog').close();pendingDeleteIds=[]}};$('undo').onclick=async()=>{if(!watchUndoIds.length)return;const ids=[...watchUndoIds];const ok=await mutate({action:'restore',ids});if(ok){watchUndoIds=[];$('undoBar').hidden=true}};
+function salesSeries(id,range,end){
+  const records=dashboardData.history?.[id]||{};
+  if(range==='daily'){
+    return endingDays(end,30).map(day=>({
+      key:day,label:short(day)+' ('+calendarDay(day).name+')',
+      value:periodValue(dashboardData,id,day,'daily','sold'),
+      hint:observationHint(dashboardData,id,day,'daily')
+    }));
+  }
+  const groups=new Map();
+  for(const date of Object.keys(records)){
+    if(date>end)continue;
+    const value=periodValue(dashboardData,id,date,'daily','sold');
+    if(value===null)continue;
+    const key=date.slice(0,range==='monthly'?7:4);
+    if(!groups.has(key))groups.set(key,{key,value:0,count:0});
+    const group=groups.get(key);
+    group.value+=value;
+    group.count++;
+  }
+  return [...groups.values()].sort((a,b)=>b.key.localeCompare(a.key)).map(group=>({
+    ...group,label:group.key.replace('-','년 ')+(range==='monthly'?'월':'년'),
+    hint:group.count+'일 기록 합계'
+  }));
+}
+function drawTrend(points,emptyText) {
+  const max=points.reduce((n,p)=>Math.max(n,Math.abs(p.value??0)),1);
+  $('trendContent').innerHTML=points.some(p=>Number.isFinite(p.value))?'<ul class="trend-series">'+points.map(({key,label,value,hint,count})=>{
+    const width=value===null?0:Math.abs(value)/max*100;
+    return '<li title="'+esc(hint)+'"><time datetime="'+esc(key)+'">'+esc(label)+(count?'<small>'+count+'일 기록</small>':'')+'</time>'+
+      '<span class="trend-track" aria-hidden="true"><span style="width:'+width+'%;'+(value<0?'background:var(--coral)':'')+'"></span></span>'+
+      '<strong>'+(value===null?'–':num(value)+'개')+'</strong></li>';
+  }).join('')+'</ul>':'<p class="trend-empty">'+esc(emptyText)+'</p>';
+}
 function showShopTrend(id,fav) {
   const shop=shops.find(s=>s.id===id);if(!shop)return;
-  const field=fav?'favorites':'sold',metric=fav?'즐겨찾기':'판매',mode=periodLabels[period];
-  const records=(period==='daily'?dashboardData.history:dashboardData.intervalHistory)?.[id]||{};
-  const points=Object.keys(records).filter(day=>day<=selectedDate).sort().map(day=>[day,periodValue(dashboardData,id,day,period,field)]).filter(([,v])=>v!==null);
-  $('trendTitle').textContent=shop.name+' '+metric+(fav?' 증감':'')+' 추이 · '+mode;
+  const metric=fav?'즐겨찾기':'판매';
   const total=fav?shop.favorites:shop.total;
+  $('trendTitle').textContent=shop.name+' '+(fav?'즐겨찾기 증감 추이 · '+periodLabels[period]:'판매 추이');
   $('trendTotal').textContent='마지막 관측 누적 '+metric+' · '+(Number.isFinite(total)?num(total)+'개':'확인 불가');
-  const url=latest(shop.url);$('trendLink').hidden=!url;if(url)$('trendLink').href=url;else $('trendLink').removeAttribute('href');
-  const ceiling=points.reduce((max,[,v])=>Math.max(max,Math.abs(v)),1);
-  $('trendContent').innerHTML=points.length?'<ul class="trend-series">'+points.map(([day,v])=>
-    '<li title="'+esc(observationHint(dashboardData,id,day,period))+'"><time datetime="'+esc(day)+'">'+esc(day)+'</time><span class="trend-track" aria-hidden="true"><span style="width:'+Math.abs(v)/ceiling*100+'%;'+(v<0?'background:var(--coral)':'')+'"></span></span><strong>'+num(v)+'개</strong></li>'
-  ).join('')+'</ul>':'<p class="trend-empty">'+mode+' '+metric+' 기록이 없습니다.</p>';
+  const url=latest(shop.url);
+  $('trendLink').hidden=!url;
+  if(url)$('trendLink').href=url;else $('trendLink').removeAttribute('href');
+  const controls=$('trendRanges');
+  controls.hidden=fav;
+  if(fav){
+    const records=(period==='daily'?dashboardData.history:dashboardData.intervalHistory)?.[id]||{};
+    const points=Object.keys(records).filter(day=>day<=selectedDate).sort().map(day=>({
+      key:day,label:day,value:periodValue(dashboardData,id,day,period,'favorites'),hint:observationHint(dashboardData,id,day,period)
+    })).filter(p=>p.value!==null);
+    drawTrend(points,periodLabels[period]+' 즐겨찾기 기록이 없습니다.');
+  }else{
+    const end=selectedDate||dashboardData.anchorDay;
+    function switchRange(range){
+      for(const button of controls.querySelectorAll('button')){
+        const on=button.dataset.trendRange===range;
+        button.classList.toggle('on',on);
+        button.setAttribute('aria-pressed',String(on));
+      }
+      const points=salesSeries(id,range,end);
+      const known=points.filter(p=>p.value!==null);
+      const totalSold=known.reduce((sum,p)=>sum+p.value,0);
+      const dates=range==='daily'?points.at(-1).key+' ~ '+end:end+' 기준';
+      $('trendSummary').textContent=dates+(known.length?' · 기록 합계 '+num(totalSold)+'개':'')+
+        (range==='daily'?' · '+known.length+'/30일 확인':' · 기록이 있는 날짜만 합산');
+      drawTrend(points,'해당 기간에 확인된 일별 판매 기록이 없습니다.');
+      $('shopTrend').scrollTop=0;
+    }
+    controls.onclick=event=>{
+      const button=event.target.closest('[data-trend-range]');
+      if(button)switchRange(button.dataset.trendRange);
+    };
+    switchRange('daily');
+  }
   $('shopTrend').showModal();
+  $('shopTrend').scrollTop=0;
 }
 $('period').onchange=e=>{period=e.target.value;render()};
 $('countryFilter').onchange = $('visibilityFilter').onchange = render;
@@ -934,7 +1039,7 @@ function render(){
   renderDeferred=false;hidePreview();renderLocal();renderListings();bindReadOnly();updateWriteControls();
 }
 render();
-function clearTrend(){const dialog=$('shopTrend');if(dialog.open)dialog.close();for(const id of ['trendTitle','trendTotal','trendContent'])$(id).replaceChildren();$('trendLink').removeAttribute('href');}
+function clearTrend(){$('trendRanges').onclick=null;$('trendSummary').textContent='';const dialog=$('shopTrend');if(dialog.open)dialog.close();for(const id of ['trendTitle','trendTotal','trendContent'])$(id).replaceChildren();$('trendLink').removeAttribute('href');}
 function clearPrivate(){
   clearListings();
   sessionEpoch++;renderDeferred=false;hasWritePermission=false;autosave.reset();
@@ -945,7 +1050,7 @@ function clearPrivate(){
   for(const id of ['table','favoriteTable','timeRank','shown','rank','dateWeekday','navCount'])$(id).replaceChildren();refreshTableLayout();
   for(const table of tableViewports){table.removeAttribute('data-frozen');table.removeAttribute('style')}
   $('search').value='';$('date').value='';$('date').removeAttribute('max');syncFilters();$('noShops').hidden=true;
-  sortActivated.clear();for(const pane of ['sales','favorites'])gridSort[pane]={key:'name',dir:'asc'};
+  sortActivated.clear();for(const pane of ['sales','favorites','listings'])gridSort[pane]={key:'name',dir:'asc'};
   $('watchLogout').hidden=true;$('watchRefresh').disabled=true;$('watchSignIn').hidden=false;$('watchSignIn').disabled=true;
   $('watchGateMessage').textContent='시트 열람 권한이 있는 Google 계정으로 로그인하세요.';
   watchStatus('연결 대기 중',false,'sign-in-required');
