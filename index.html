@@ -466,13 +466,13 @@ th .shop-select { vertical-align:middle; margin-right:6px; }
   <a id="trendLink" class="shop-link" target="_blank" rel="noopener" aria-label="Etsy 샵 열기" title="샵 메인 · Most recent"><svg aria-hidden="true" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M13 5h6v6m0-6-9 9m7-1v6H5V7h6"/></svg></a>
 </dialog><dialog id="deleteDialog" aria-labelledby="deleteTitle" aria-describedby="deleteDescription"><h2 id="deleteTitle">샵 삭제</h2><p id="deleteDescription">삭제한 샵은 관측 이력은 보존한 채 추적만 중단됩니다.</p><p id="deleteNames" class="muted"></p><div class="row"><span></span><div class="actions"><button id="deleteCancel" type="button">취소</button><button id="deleteConfirm" class="primary" type="button">삭제</button></div></div></dialog>
 <script src="./config.js?v=20261125-rows7"></script>
-<script src="./sheets-data.js?v=20261125-rows7"></script>
+<script src="./sheets-data.js?v=20261230-listing-history"></script>
 <script src="./sheets-write.js?v=20261125-rows7"></script>
 <script src="./remote-data.js?v=listinglog1"></script>
 <script src="./autosave.js?v=20261125-rows7"></script>
 <script>(()=>{
 'use strict';
-const emptyData=()=>({anchorDay:'',shops:[],customColumns:[],history:{},intervalHistory:{},dailySources:{}});
+const emptyData=()=>({anchorDay:'',shops:[],customColumns:[],history:{},intervalHistory:{},dailySources:{},listingHistory:{},latestListingDay:''});
 let dashboardData=emptyData(),shops=[],selectedDate='';
 const periodLabels={daily:"일별 합계",am:"00~12시",pm:"12~24시"};
 let period="daily",activePane="sales";
@@ -560,8 +560,6 @@ async function syncListingLog(force=false){
     const rows=await remote.readListingLog();
     if(request!==listingRequest||epoch!==sessionEpoch||!watchLoaded)return;
     const next=parseListingLog(rows);
-    const latest=Object.keys(next).sort().pop();
-    if(!listingDay.value||listingDay.value===listingDay.max)listingDay.value=latest||dashboardData.anchorDay;
     listingRecords=next;
     listingReadAt=Date.now();
   }catch{
@@ -579,11 +577,9 @@ async function syncListingLog(force=false){
 const listingDay = $('listingDay');
 function listingShopKey(shop){return cleanShopUrl(shop.url)?.toLowerCase()}
 function listingDelta(shop,day){
-  const key=listingShopKey(shop);
-  const entry=listingRecords[day]?.[key],prior=listingRecords[previousDay(day)]?.[key];
-  if(!entry&&!prior)return periodValue(dashboardData,shop.id,day,'daily','listings');
-  if(entry?.paused||prior?.paused||!Number.isFinite(entry?.count)||!Number.isFinite(prior?.count))return null;
-  return entry.count-prior.count;
+  const current=listingQuantity(shop,day);
+  const previous=listingQuantity(shop,previousDay(day));
+  return Number.isFinite(current)&&Number.isFinite(previous)?current-previous:null;
 }
 function listingComparison(shop) {
   const key=listingShopKey(shop);
@@ -612,7 +608,8 @@ function openListingShop(shop){
   else if(current?.paused)content+='<p>샵 휴점 중입니다. 상품 변화를 비교하지 않았습니다.</p>';
   else if(current?.complete)content+='<p>첫 전체 기록입니다. 다음 전체 기록부터 추가되거나 사라진 상품만 표시합니다.</p>';
   else if(current)content+='<p>일부 상품만 확인되어 비교를 건너뛰었습니다.</p>';
-  else content+='<p>이 날짜에 샵을 확인한 기록이 없습니다. 기준일을 바꿔 주세요.</p>';
+  else if(Number.isFinite(count))content+='<p>이날은 수량만 확인했어요. 상품별 변경 내역은 전체 목록을 비교한 날에 볼 수 있습니다.</p>';
+  else content+='<p>이날은 공개 수량을 확인할 수 없습니다.</p>';
   $('listingBody').innerHTML=content;
   $('listingPopup').showModal();
   $('listingPopup').scrollTop=0;
@@ -637,14 +634,15 @@ function applyGridSort(button){
 function listingQuantity(shop,day){
   const entry=listingRecords[day]?.[listingShopKey(shop)];
   if(entry)return entry.paused?null:entry.count;
-  return day===dashboardData.anchorDay?shop.items:null;
+  return dashboardData.listingHistory?.[shop.id]?.[day]?.count??null;
 }
 function renderListings(){
   if(!watchLoaded||activePane!=='listings')return;
   const dates=Object.keys(listingRecords);
-  const latest=dates.concat(dashboardData.anchorDay).sort().pop();
+  const latest=dates.concat(dashboardData.latestListingDay||dashboardData.anchorDay).sort().pop();
+  const followLatest=!listingDay.value||listingDay.value===listingDay.max;
   listingDay.max=latest;
-  if(!listingDay.value||!listingDay.validity.valid)listingDay.value=dates.sort().at(-1)||latest;
+  if(followLatest||!listingDay.validity.valid)listingDay.value=latest;
   const week=endingDays(listingDay.value,7);
   const columns=[{key:'name',name:'샵명'},...week.map(day=>({key:'day:'+day,name:short(day),day}))];
   if(!columns.some(col=>col.key===gridSort.listings.key)){
@@ -659,13 +657,13 @@ function renderListings(){
       const value=listingQuantity(shop,day);
       const diff=listingDelta(shop,day);
       const label=!entry?.paused&&Number.isFinite(diff)?'<small class="'+(diff>0?'positive':diff<0?'negative':'')+'">'+changeLabel(diff)+'</small>':'';
-      return '<td class="'+calendarDay(day).style+'">'+(entry?.paused?'휴점':Number.isFinite(value)?num(value):'–')+label+'</td>';
+      return '<td class="'+calendarDay(day).style+'">'+(entry?.paused?'휴점':Number.isFinite(value)?num(value):'확인 불가')+label+'</td>';
     });
     return '<tr><td><button class="shop-name" data-listing-trend="'+esc(shop.id)+'" aria-haspopup="dialog">'+esc(shop.name)+'</button></td>'+cells.join('')+'</tr>';
   });
   $('listingGrid').innerHTML='<table><thead><tr>'+headers+'</tr></thead><tbody>'+rows.join('')+'</tbody></table>';
   $('listingNote').textContent=listingError||($('syncListings').disabled?'Google Sheets에서 상품 기록을 불러오는 중…':
-    dates.length?'Google Sheets · 마지막 상품 기록 '+dates.sort().at(-1)+' · 기록이 있는 '+dates.length+'일 · 전체 기록끼리 비교합니다.':'상품 기록이 없습니다. 시트의 수량 변화만 표시합니다.');
+    '한국시간 기준 활성 리스팅 수와 전날 대비 증감입니다. 이틀 연속 수량이 확인된 경우에만 증감이 표시됩니다.');
 }
 $('listingGrid').onclick=e=>{
   const sort=e.target.closest('[data-sort]');
@@ -1007,7 +1005,7 @@ function setupTrendMonths(id,end,lastDay,listings){
   const select=$('trendMonth');
   const last=lastDay.slice(0,7);
   const dates=Object.keys(dashboardData.history?.[id]||{});
-  if(listings)dates.push(...Object.keys(listingRecords));
+  if(listings)dates.push(...Object.keys(dashboardData.listingHistory?.[id]||{}),...Object.keys(listingRecords));
   const firstYear=dates.reduce((year,day)=>Math.min(year,Number(day.slice(0,4))),Number(end.slice(0,4)));
   const choices=[];
   for(let year=Number(last.slice(0,4));year>=firstYear;year--){
@@ -1018,6 +1016,13 @@ function setupTrendMonths(id,end,lastDay,listings){
   }
   select.replaceChildren(...choices);
   select.value=end.slice(0,7);
+}
+function listingHint(shop,day){
+  const entry=listingRecords[day]?.[listingShopKey(shop)];
+  if(entry?.paused)return '휴점';
+  const count=listingQuantity(shop,day);
+  if(!Number.isFinite(count))return '수량 확인 불가';
+  return '활성 리스팅 '+num(count)+'개 · '+(listingDelta(shop,day)===null?'전날 수량 미확인':'전일 대비');
 }
 function shopSeries(shop,metric,range,end,lastDay){
   const records=dashboardData.history?.[shop.id]||{};
@@ -1031,12 +1036,16 @@ function shopSeries(shop,metric,range,end,lastDay){
     return dates.map(day=>({
       key:day,label:short(day)+' ('+calendarDay(day).name+')',
       value:valueFor(day),
-      hint:day>lastDay?'마지막 집계일 이후':metric==='listings'&&listingRecords[day]?.[listingShopKey(shop)]?'상품 기록 전일 대비':observationHint(dashboardData,shop.id,day,'daily')
+      missing:metric==='listings'&&day<=lastDay?(Number.isFinite(listingQuantity(shop,day))?'비교 불가':'미확인'):null,
+      hint:day>lastDay?'마지막 집계일 이후':metric==='listings'?listingHint(shop,day):observationHint(dashboardData,shop.id,day,'daily')
     }));
   }
   const groups=new Map();
   const days=new Set(Object.keys(records));
-  if(metric==='listings')for(const day of Object.keys(listingRecords))days.add(day);
+  if(metric==='listings'){
+    for(const date of Object.keys(dashboardData.listingHistory?.[shop.id]||{}))days.add(date);
+    for(const date of Object.keys(listingRecords))days.add(date);
+  }
   for(const date of days){
     if(date>end)continue;
     const value=valueFor(date);
@@ -1054,11 +1063,11 @@ function shopSeries(shop,metric,range,end,lastDay){
 }
 function drawTrend(points,emptyText,showDates=false,signed=false) {
   const max=points.reduce((n,p)=>Math.max(n,Math.abs(p.value??0)),1);
-  $('trendContent').innerHTML=showDates||points.some(p=>Number.isFinite(p.value))?'<ul class="trend-series">'+points.map(({key,label,value,hint,count})=>{
+  $('trendContent').innerHTML=showDates||points.some(p=>Number.isFinite(p.value))?'<ul class="trend-series">'+points.map(({key,label,value,hint,count,missing})=>{
     const width=value===null?0:Math.abs(value)/max*100;
     return '<li title="'+esc(hint)+'"><time datetime="'+esc(key)+'">'+esc(label)+(count?'<small>'+count+'일 기록</small>':'')+'</time>'+
       '<span class="trend-track" aria-hidden="true"><span style="width:'+width+'%;'+(value<0?'background:var(--coral)':'')+'"></span></span>'+
-      '<strong>'+(value===null?'–':signed?changeLabel(value):num(value)+'개')+'</strong></li>';
+      '<strong>'+(value===null?esc(missing||'–'):signed?changeLabel(value):num(value)+'개')+'</strong></li>';
   }).join('')+'</ul>':'<p class="trend-empty">'+esc(emptyText)+'</p>';
 }
 function showShopTrend(id,metric){

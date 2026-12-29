@@ -110,10 +110,24 @@
   }
   function readDaily(rows, active) {
     const latest = new Map(), history = dict(), sources = dict();
+    // Inventory is a snapshot at collection time. Sales keep their reporting day.
+    const listingHistory = dict();
+    let latestListingDay = '';
+    function observe(id, t, value) {
+      if (!Number.isFinite(t)) return;
+      const at = stamp(t), day = at.slice(0,10);
+      if (!day) return;
+      const dates = listingHistory[id] ||= dict();
+      if (!dates[day] || dates[day].at <= at) dates[day] = {at,count:counter(value)};
+      if (day > latestListingDay) latestListingDay = day;
+    }
     for (const r of rows) {
       const id = text(r[0]), shop = active.get(id);
-      if (!shop || r[9] !== '일별' || ['실패','집계제외'].includes(r[11]) || urlKey(r[10]) !== urlKey(shop.url)) continue;
-      const day = normalizeDay(r[1]), t = ms(r[2]);
+      if (!shop || ['실패','집계제외'].includes(r[11]) || urlKey(r[10]) !== urlKey(shop.url)) continue;
+      const t = ms(r[2]);
+      if (['기준값','부분일','일별','집계중'].includes(r[9])) observe(id,t,r[5]);
+      if (r[9] !== '일별') continue;
+      const day = normalizeDay(r[1]);
       if (!day || !Number.isFinite(t)) fail('일별관측: 확정 행의 날짜와 실제 관측 시각을 확인하세요.');
       const key = JSON.stringify([id,day]), old = latest.get(key);
       if (!old || t >= old.t) latest.set(key,{id,day,t,r});
@@ -125,7 +139,10 @@
       const memo = text(r[12]), prefix = '시간추적: ';
       (sources[id] ||= dict())[day] = memo.startsWith(prefix) ? memo.slice(prefix.length) : '기존 일별관측';
     }
-    return {history,sources};
+    for (const shop of active.values()) {
+      if (shop.time && counter(shop.items) !== null) observe(shop.id,ms(shop.time),shop.items);
+    }
+    return {history,sources,listingHistory,latestListingDay};
   }
   function readIntervals(rows, active) {
     const picked = new Map(), history = dict();
@@ -171,7 +188,7 @@
     if (!fetchedAt) fail('읽은 시각을 확인하세요.');
     return {anchorDay:anchor > intervals.latestDay ? anchor : intervals.latestDay,collectedAt:stamp(last),fetchedAt,
       shops:Array.from(active.values()),customColumns:columns,history:d.history,intervalHistory:intervals.history,
-      dailySources:d.sources,pinned:[],sheetUrl:text(options.sheetUrl)};
+      dailySources:d.sources,listingHistory:d.listingHistory,latestListingDay:d.latestListingDay,pinned:[],sheetUrl:text(options.sheetUrl)};
   }
   return {buildDashboardData,normalizeDay,cleanShopUrl};
 });
