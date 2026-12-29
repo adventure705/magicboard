@@ -144,6 +144,71 @@
     }
     return {history,sources,listingHistory,latestListingDay};
   }
+  // Shop rows can move independently in each tab. Counts belong to their KST
+  // observation day; daily SOLD belongs to the sales period ending at midnight.
+  function readMetricColumns(tabs, active) {
+    function metric(title, start) {
+      const [headers,...rows] = tabs[title] || [];
+      if (headers?.[0] !== '샵 ID' || headers[1] !== '샵명' || headers.length <= start) {
+        fail(title + ': 머리글을 읽지 못했습니다.');
+      }
+      const dates = headers.slice(start).map(normalizeDay);
+      if (dates.some(d=>!d) || new Set(dates).size !== dates.length) fail(title + ': 날짜를 확인하세요.');
+      const byShop = new Map();
+      for (const row of rows) {
+        const id = text(row[0]);
+        if (!id || !active.has(id)) continue;
+        if (byShop.has(id)) fail(title + ': 중복 샵 ID입니다.');
+        const days = dict();
+        dates.forEach((day,j)=>{
+          const value = row[start+j];
+          if (!nonempty(value)) return;
+          if (text(value).startsWith('#')) fail(title + ': 수식 계산을 확인하세요.');
+          days[day] = title==='일별 SOLD' ? number(value) : counter(value);
+        });
+        byShop.set(id,days);
+      }
+      return {dates,byShop};
+    }
+    const totals = metric('누적 SOLD',2);
+    const sold = metric('일별 SOLD',2);
+    const items = metric('활성 리스팅',5);
+    const favorites = metric('샵 즐겨찾기',2);
+    const history = dict(), sources = dict(), listingHistory = dict();
+    let latestListingDay = '';
+    for (const [id,shop] of active) {
+      const counts = items.byShop.get(id) || dict();
+      const likes = favorites.byShop.get(id) || dict();
+      const snapshots = listingHistory[id] = dict();
+      for (const [date,count] of Object.entries(counts)) {
+        snapshots[date] = {count};
+        if (date > latestListingDay) latestListingDay = date;
+      }
+      // Preserve a new shop's first reading before its first midnight.
+      const seen = shop.time.slice(0,10);
+      // Do not overwrite a later noon refresh with an older midnight total.
+      const total = totals.byShop.get(id)?.[totals.dates[0]];
+      if (total != null && (totals.dates[0] > seen || (totals.dates[0] === seen && shop.total === null))) {
+        shop.total = total;
+      }
+      if (seen && !Object.hasOwn(snapshots,seen) && counter(shop.items) !== null) {
+        snapshots[seen] = {at:shop.time,count:shop.items};
+        if (seen > latestListingDay) latestListingDay = seen;
+      }
+      const sales = sold.byShop.get(id) || dict();
+      for (const day of sold.dates) {
+        const next = stamp(ms(day,true)+DAY).slice(0,10);
+        const diff = series => Number.isFinite(series[day]) && Number.isFinite(series[next])
+          ? series[next]-series[day] : null;
+        const record = {sold:sales[day]??null,favorites:diff(likes),listings:diff(counts)};
+        if (Object.values(record).every(x=>x===null)) continue;
+        (history[id] ||= dict())[day] = record;
+        (sources[id] ||= dict())[day] = '한국시간 일별 집계';
+      }
+    }
+    return {history,sources,listingHistory,latestListingDay};
+  }
+
   function readIntervals(rows, active) {
     const picked = new Map(), history = dict();
     let latestDay = '';
@@ -175,15 +240,16 @@
   }
   function buildDashboardData(input, options = {}) {
     const reg = table(input?.registry, registryHeader, '샵목록', true);
-    const daily = table(input?.daily, dailyHeader, '일별관측');
+    const daily = input?.metrics ? null : table(input?.daily, dailyHeader, '일별관측');
     const raw = table(input?.intervals, intervalHeader, '구간별관측');
     const settings = table(input?.settings, ['항목','값'], '설정안내');
     const anchors = settings.rows.filter(r => r[0] === '기준일');
     const anchor = anchors.length === 1 && normalizeDay(anchors[0][1]);
     if (!anchor) fail('설정안내: 기준일을 읽을 수 없습니다.');
     const {ids,active,columns,last} = readShops(reg);
-    if (!ids.size && (daily.rows.length || raw.rows.length)) fail('샵목록: 관측 기록이 있으나 샵 목록을 읽지 못했습니다.');
-    const d = readDaily(daily.rows,active), intervals = readIntervals(raw.rows,active);
+    if (!ids.size && (daily?.rows.length || input?.metrics || raw.rows.length)) fail('샵목록: 관측 기록이 있으나 샵 목록을 읽지 못했습니다.');
+    const d = daily ? readDaily(daily.rows,active) : readMetricColumns(input.metrics,active);
+    const intervals = readIntervals(raw.rows,active);
     const now = options.now ?? Date.now(), fetchedAt = stamp(typeof now === 'number' ? now : ms(now));
     if (!fetchedAt) fail('읽은 시각을 확인하세요.');
     return {anchorDay:anchor > intervals.latestDay ? anchor : intervals.latestDay,collectedAt:stamp(last),fetchedAt,

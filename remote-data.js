@@ -46,7 +46,8 @@
     const cacheKey='magic-board.google-token.'+CACHE_VERSION+'.'+encodeURIComponent(clientId)+'.'+encodeURIComponent(sid)+'.'+encodeURIComponent(SCOPE);
     let token='',expiresAt=0,grantedScope='',tokenClient,ready=false,busy=false,verified=false,writeGranted=false,epoch=0;
     let expiryTimer,pollTimer,requestController,probeState=null,refreshCount=0;
-    const fullRanges=["'샵목록'","'일별관측'!A1:M","'구간별관측'!A1:Q","'설정안내'!A1:B"];
+    const metricTabs=["활성 리스팅","누적 SOLD","일별 SOLD","샵 즐겨찾기"];
+    const fullRanges=["'샵목록'","'구간별관측'!A1:Q","'설정안내'!A1:B",...metricTabs.map(name=>"'"+name+"'")];
     const sheetUrl='https://docs.google.com/spreadsheets/d/'+encodeURIComponent(sid)+'/edit';
     function valid(){return !!token&&Date.now()<expiresAt}
     function cacheDrop(){try{root.sessionStorage?.removeItem(cacheKey)}catch{}}
@@ -68,8 +69,12 @@
     }
     function expired(){clear();state('expired','로그인이 만료됐습니다. 다시 로그인해 주세요.',true)}
     function probeRanges(data){
-      const ds=Math.max(2,data.daily.length-200),ts=Math.max(2,data.intervals.length-200);
-      return {ranges:["'샵목록'","'설정안내'!A1:B",`'일별관측'!A${ds}:M`,`'구간별관측'!A${ts}:Q`],fingerprint:JSON.stringify([data.registry,data.settings,data.daily.slice(ds-1),data.intervals.slice(ts-1)])};
+      const ts=Math.max(2,data.intervals.length-200);
+      const preview=metricTabs.map(name=>data.metrics[name].map(row=>row.slice(0,9)));
+      return {
+        ranges:["'샵목록'","'설정안내'!A1:B",`'구간별관측'!A${ts}:Q`,...metricTabs.map(name=>"'"+name+"'!A:I")],
+        fingerprint:JSON.stringify([data.registry,data.settings,data.intervals.slice(ts-1),...preview])
+      };
     }
     async function api(suffix,{method='GET',body,signal}={}){
       const headers={Authorization:'Bearer '+token};if(body)headers['Content-Type']='application/json';
@@ -84,7 +89,9 @@
       return body.valueRanges.map(range=>Array.isArray(range.values)?range.values:[]);
     }
     async function readFull(signal){
-      const rows=await batch(fullRanges,signal);const source={registry:rows[0],daily:rows[1],intervals:rows[2],settings:rows[3]};
+      const rows=await batch(fullRanges,signal);
+      const source={registry:rows[0],intervals:rows[1],settings:rows[2],
+        metrics:Object.fromEntries(metricTabs.map((name,i)=>[name,rows[3+i]]))};
       const data=root.MagicBoardSheets.buildDashboardData(source,{now:new Date(),sheetUrl});
       return {data,source,probe:probeRanges(source)};
     }
@@ -124,8 +131,10 @@
         if(request.action==='patch'&&Object.hasOwn(request.values||{},'url')){
           const old=before.data.shops.find(s=>s.id===request.id);
           if(old&&root.MagicBoardSheets.cleanShopUrl(old.url).toLowerCase()!==root.MagicBoardSheets.cleanShopUrl(request.values.url).toLowerCase()){
-            const headers=before.source.daily[0],idCol=headers.indexOf('샵 ID'),kindCol=headers.indexOf('기록 종류'),urlCol=headers.indexOf('출처 URL');
-            if(before.source.daily.slice(1).some(row=>row[idCol]===request.id&&row[kindCol]==='일별'&&!row[urlCol]))throw new Error('출처가 없는 과거 기록이 있어 이 주소 변경은 기존 편집 페이지에서 처리해 주세요.');
+            // Preserve the origin check only for an explicit shop URL change.
+            const [original]=await batch(["'일별관측'!A1:M"],requestController.signal);current();
+            const headers=original[0],idCol=headers.indexOf('샵 ID'),kindCol=headers.indexOf('기록 종류'),urlCol=headers.indexOf('출처 URL');
+            if(original.slice(1).some(row=>row[idCol]===request.id&&row[kindCol]==='일별'&&!row[urlCol]))throw new Error('출처가 없는 과거 기록이 있어 이 주소 변경은 기존 편집 페이지에서 처리해 주세요.');
           }
         }
         if(plan.append){posted=true;await api('/values/'+encodeURIComponent(plan.append.range)+':append?valueInputOption=RAW&insertDataOption=INSERT_ROWS',{method:'POST',signal:requestController.signal,body:{majorDimension:'ROWS',values:plan.append.values}});current()}
